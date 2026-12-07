@@ -66,7 +66,7 @@ The code was tested with Python 3.13, PyTorch 2.11 (CUDA 12.8) and OpenCV 5.1 on
 
 ## 2. Data and pretrained models
 
-Download the **dataset** and the **pretrained models** from Zenodo (links above). Extract them into the repository root so you have:
+Download the **[dataset](https://doi.org/10.5281/zenodo.17726414)** and the **[pretrained models](https://doi.org/10.5281/zenodo.17737703)** from Zenodo. Extract them into the repository root so you have:
 
 ```
 Root-Segmentation-Beyond-Species-Boundaries/
