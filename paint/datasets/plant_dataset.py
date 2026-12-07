@@ -1,82 +1,71 @@
-import cv2
-from torchvision import transforms
-import torch.utils.data as data
 import os
-from glob import glob
-import numpy as np
 import random
-import torchvision.transforms.functional as F
+
+import cv2
+import numpy as np
 import torch
-from PIL import Image
+import torch.utils.data as data
+
+from utils.features import read_gray
+from utils.inference import to_tensor
+
+GRADIENT_DIRS = ('images_gradient3', 'images_gradient7')
 
 
-def random_crop(im_h, im_w, crop_h, crop_w):
-    res_h = im_h - crop_h
-    res_w = im_w - crop_w
-    i = random.randint(0, res_h)
-    j = random.randint(0, res_w)
-    return i, j, crop_h, crop_w
+def stem(name):
+    return os.path.splitext(name)[0]
 
 
-class Plant(data.Dataset):
-    def __init__(self, root_path, method='train', crop_size=512, val_path='val.txt', train_path='train.txt', test_path='test.txt',prob_full=0.5):
-        self.root_path = root_path
-        if method not in ['train', 'val', 'test']:
-            raise Exception("not implemented")
-        self.method = method
+class MulticlassRootDataset(data.Dataset):
+    """Multiclass root dataset.
+
+    Expects, for each image name `<n>`:
+        <data_dir>/images_gradient3/<n>.png, images_gradient7/<n>.png   (made by prepare.py)
+        <data_dir>/masks/<n>.npy                                         (integer labels 0..num_classes-1)
+
+    The binary channel is the ground-truth root mask (label > 0), as used to train the paper's model.
+    """
+
+    def __init__(self, data_dir, names, train=True, crop_size=768):
+        self.data_dir = data_dir
+        self.names = list(names)
+        self.train = train
         self.crop_size = crop_size
-        self.prob_full = prob_full
-        self.transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-        ])
-        self.im_list = []
-        if method == 'train':
-            img_list_path = train_path
-        elif method == 'val':
-            img_list_path = val_path
-        else:
-            img_list_path = test_path
-        try:
-            with open(img_list_path) as f:
-                for i in f:
-                    self.im_list.append(os.path.join(self.root_path, 'images/{}'.format(i.strip())))
-        except:
-            raise Exception("please give right info")
-
+        missing = [d for d in GRADIENT_DIRS if not os.path.isdir(os.path.join(data_dir, d))]
+        if missing:
+            raise FileNotFoundError('{} not found in {}. Run paint/prepare.py --data-dir {} first.'.format(
+                ', '.join(missing), data_dir, data_dir))
+        absent = [n for n in self.names if not os.path.exists(os.path.join(data_dir, 'masks', stem(n) + '.npy'))]
+        if absent:
+            raise FileNotFoundError('No mask in {}/masks for: {}'.format(data_dir, ', '.join(absent)))
 
     def __len__(self):
-        return len(self.im_list)
+        return len(self.names)
 
-    def __getitem__(self, item):
-        img_path = self.im_list[item]
-        # img = cv2.imread(img_path)
-        # img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        img_R = cv2.imread(img_path.replace('images', 'images_gradient3'), 0)
-        img_G = cv2.imread(img_path.replace('images', 'images_binary'), 0)
-        img_B = cv2.imread(img_path.replace('images', 'images_gradient7'), 0)
-        img = np.stack([img_R, img_G, img_B], axis=2)
+    def __getitem__(self, index):
+        name = stem(self.names[index])
+        grad3, grad7 = (read_gray(os.path.join(self.data_dir, d, name + '.png')) for d in GRADIENT_DIRS)
+        labels = np.load(os.path.join(self.data_dir, 'masks', name + '.npy')).astype(np.uint8)
+        binary = (labels > 0).astype(np.uint8) * 255
+        img = np.stack([grad3, binary, grad7], axis=2)
+        if self.train:
+            img, labels = random_resize_or_crop(img, labels, self.crop_size)
+        return to_tensor(img), torch.from_numpy(labels).long().unsqueeze(0)
 
-        gd_path = img_path.replace('images', 'labels').replace('png', 'npy')
-        labels = np.load(gd_path)
-        if self.method == 'train':
-            img, labels = self.resize_crop_transform(img, labels)
-        return self.transform(img), torch.from_numpy(labels.copy()).long().unsqueeze(0)
 
-    def resize_crop_transform(self, img, labels):
-        if random.random() < self.prob_full:
-            W, H = self.crop_size, self.crop_size
-            img = cv2.resize(img, (W, H), interpolation=cv2.INTER_CUBIC)
-            labels = cv2.resize(labels, (W, H), interpolation=cv2.INTER_NEAREST)
-        else:
-            H, W, C = img.shape
-            i, j, h, w = random_crop(H, W, self.crop_size, self.crop_size)
-            labels = labels[i: (i + h), j: (j + w)]
-            img = img[i: (i + h), j: (j + w)]
-
-        if random.random() > 0.5:
-            img = np.fliplr(img)
-            labels = np.fliplr(labels)
-
-        return img.copy(), labels
-
+def random_resize_or_crop(img, labels, size):
+    """With p=0.5 resize the whole image to size x size, otherwise take a random size x size crop.
+    Then flip horizontally with p=0.5."""
+    h, w = labels.shape
+    if random.random() < 0.5 or h < size or w < size:
+        img = cv2.resize(img, (size, size), interpolation=cv2.INTER_CUBIC)
+        labels = cv2.resize(labels, (size, size), interpolation=cv2.INTER_NEAREST)
+    else:
+        i = random.randint(0, h - size)
+        j = random.randint(0, w - size)
+        img = img[i:i + size, j:j + size]
+        labels = labels[i:i + size, j:j + size]
+    if random.random() < 0.5:
+        img = np.fliplr(img)
+        labels = np.fliplr(labels)
+    return np.ascontiguousarray(img), np.ascontiguousarray(labels)

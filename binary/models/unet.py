@@ -19,9 +19,9 @@ class DecoderBlock(nn.Module):
         up_in_channels      : 64,       up_out_channels     : 64
         conv_in_channels    : 128,      conv_out_channels   : 64
         """
-        if up_in_channels == None:
+        if up_in_channels is None:
             up_in_channels = conv_in_channels
-        if up_out_channels == None:
+        if up_out_channels is None:
             up_out_channels = conv_out_channels
 
         self.up = nn.ConvTranspose2d(up_in_channels, up_out_channels, kernel_size=2, stride=2)
@@ -42,9 +42,12 @@ class DecoderBlock(nn.Module):
 
 
 class UnetResnet34(nn.Module):
-    def __init__(self, num_classes=2):
+    def __init__(self, num_classes=2, pretrained=True):
+        """pretrained: initialise the encoder with ImageNet weights (used when training
+        from scratch). Set False when loading a trained checkpoint."""
         super().__init__()
-        resnet34 = torchvision.models.resnet34(pretrained=True)
+        weights = torchvision.models.ResNet34_Weights.IMAGENET1K_V1 if pretrained else None
+        resnet34 = torchvision.models.resnet34(weights=weights)
         filters = [64, 128, 256, 512]
 
         self.firstlayer = nn.Sequential(*list(resnet34.children())[:3])

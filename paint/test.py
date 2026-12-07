@@ -1,96 +1,87 @@
-# import matplotlib.pyplot as plt
-import glob
-import os
-from models.unet import UnetResnet34
-import torch
-from PIL import Image
-from torchvision import transforms
-import cv2
+"""Run the multiclass (stage 2) model and, optionally, evaluate it.
+
+The binary input channel comes from the binary model's predictions (binary/test.py), stored as
+<binary-dir>/<name>.png. Writes a colour-coded prediction per image to <out-dir>/<name>.png.
+If --mask-dir is given, reports per-class IoU / Dice and their mean over all classes (including
+background), computed per image and averaged over images. The pooled-pixel mean is also shown.
+
+Example:
+    python paint/test.py --weights weights/multiclass.pth \
+        --input-dir plant_data/multiclass/images --binary-dir plant_data/multiclass/images_binary \
+        --list plant_data/test_joint.txt --mask-dir plant_data/multiclass/masks \
+        --out-dir outputs/multiclass_joint
+"""
 import argparse
+import os
+
+import cv2
 import numpy as np
-def gradient_orientation_robust(img, ksize):
-    gx = cv2.Sobel(img, cv2.CV_64F, 1, 0, ksize=ksize)
-    gy = cv2.Sobel(img, cv2.CV_64F, 0, 1, ksize=ksize)
-    orientation = np.arctan2(gy, gx)
-    magnitude = np.sqrt(gx**2 + gy**2)
-    threshold = np.percentile(magnitude, 75)
-    orientation_norm = ((orientation + np.pi) / (2 * np.pi) * 255).astype(np.uint8)
-    orientation_norm[magnitude < threshold] = 0
-    orientation_norm = cv2.normalize(orientation_norm, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-    return orientation_norm
+import torch
+from tqdm import tqdm
 
+from models.unet import UnetResnet34
+from utils.features import compute_gradients, list_images, read_gray
+from utils.inference import get_device, predict, to_tensor
+from utils.metrics import SegmentationMetrics
 
-args = None
+CLASS_NAMES = ['background', 'cortex', 'metaxylem', 'stele tissue', 'aerenchyma',
+               'vascular bundle', 'sclerenchyma', 'epidermis', 'endodermis']
+# RGB colour of each class in the saved predictions
+COLOURS = np.array([[0, 0, 0], [255, 156, 0], [0, 0, 255], [255, 0, 255], [255, 0, 0],
+                    [255, 255, 0], [125, 60, 152], [255, 3, 127], [3, 252, 69]], dtype=np.uint8)
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Test')
-    parser.add_argument('--model_path', default='',
-                        help='model_path')
-    parser.add_argument('--predict_path', default='',
-                        help='predict path')
-    parser.add_argument('--data_path', default='',
-                        help='data path')
-    parser.add_argument('--binary_path', default='images_binary',
-                        help='binary path')
-   
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--weights', required=True, help='multiclass model weights (.pth)')
+    parser.add_argument('--input-dir', required=True, help='folder of raw images (png, jpg, tif)')
+    parser.add_argument('--binary-dir', required=True, help='binary masks predicted by binary/test.py')
+    parser.add_argument('--out-dir', required=True, help='where to write the colour-coded predictions')
+    parser.add_argument('--list', default=None, help='optional text file of image names to process (default: all)')
+    parser.add_argument('--mask-dir', default=None, help='optional ground-truth label maps (<name>.npy) to evaluate')
+    parser.add_argument('--resize', type=int, default=1024, help='images are resized to this for prediction')
+    parser.add_argument('--device', default='auto', help="'auto', 'cuda', 'mps', 'cpu', ...")
+    return parser.parse_args()
 
-    args = parser.parse_args()
-    return args
+
+def main():
+    args = parse_args()
+    num_classes = len(CLASS_NAMES)
+    device = get_device(args.device)
+    model = UnetResnet34(num_classes=num_classes, pretrained=False)
+    model.load_state_dict(torch.load(args.weights, map_location='cpu'))
+    model.to(device).eval()
+
+    names = list_images(args.input_dir, args.list)
+    os.makedirs(args.out_dir, exist_ok=True)
+    metrics = SegmentationMetrics(num_classes) if args.mask_dir else None
+    print('Predicting {} images on {}'.format(len(names), device))
+
+    for name in tqdm(names):
+        base = os.path.splitext(name)[0]
+        gray = read_gray(os.path.join(args.input_dir, name))
+        grad3, grad7 = compute_gradients(gray)
+        binary = read_gray(os.path.join(args.binary_dir, base + '.png'))
+        if binary.shape != gray.shape:
+            raise ValueError('Binary mask for {} is {} but the image is {}'.format(name, binary.shape, gray.shape))
+        inputs = to_tensor(np.stack([grad3, binary, grad7], axis=2)).unsqueeze(0).to(device)
+        pred = predict(model, inputs, resize=args.resize)
+        cv2.imwrite(os.path.join(args.out_dir, base + '.png'), cv2.cvtColor(COLOURS[pred], cv2.COLOR_RGB2BGR))
+        if metrics is not None:
+            metrics.update(pred, np.load(os.path.join(args.mask_dir, base + '.npy')))
+
+    print('Predictions written to {}'.format(args.out_dir))
+    if metrics is not None:
+        iou, dice = metrics.per_class()
+        s = metrics.summary()
+        print('Scores per image, averaged over {} images (classes absent from an image are skipped)'.format(len(names)))
+        print('{:<16} {:>7} {:>7}'.format('class', 'IoU', 'Dice'))
+        for cls, i, d in zip(CLASS_NAMES, iou, dice):
+            print('{:<16} {:>7.2f} {:>7.2f}'.format(cls, i * 100, d * 100))
+        print('{:<16} {:>7.2f} {:>7.2f}   (std over images: IoU {:.2f}, Dice {:.2f})'.format(
+            'mean', s['mIoU'] * 100, s['mDice'] * 100, s['mIoU_std'] * 100, s['mDice_std'] * 100))
+        print('{:<16} {:>7.2f} {:>7.2f}   (alternative: pixels pooled over all images)'.format(
+            'pooled mean', s['pooled_mIoU'] * 100, s['pooled_mDice'] * 100))
 
 if __name__ == '__main__':
-    args = parse_args()
-        
-    model = UnetResnet34(num_classes=9)
-    model.load_state_dict(torch.load(args.model_path, map_location=torch.device('cpu')))
-    device = torch.device('mps' if torch.mps.is_available() else 'cpu')
-    model = model.to(device)
-
-    data_list = glob.glob(os.path.join(args.data_path, '*.png'))
-
-
-    color_table = np.array([[0, 0, 0], [255, 156, 0], [0, 0, 255], [255, 0, 255],
-                            [255, 0, 0], [255, 255, 0], [125, 60, 152], [255, 3, 127], [3, 252, 69]])
-    #color_table = np.array([[0, 0, 0], [255, 255, 255]])
-
-    w_transform = transforms.Compose([
-                transforms.ToTensor(),
-                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-            ])
-    import tqdm
-
-    os.makedirs(args.predict_path, exist_ok=True)
-    for im_path in tqdm.tqdm(data_list):
-        im = cv2.imread(im_path, 0)
-        #img = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
-        im_R = gradient_orientation_robust(im, 3)
-        im_B = gradient_orientation_robust(im, 7)
-        im_G = cv2.imread(im_path.replace('images', args.binary_path).replace('TIFF', 'png'), 0)
-        img = np.stack([im_R, im_G, im_B], axis=2)
-        inputs = w_transform(img)
-        inputs = inputs.unsqueeze(0).to(device)
-
-        B, C, H, W = inputs.shape
-        inputs = torch.nn.functional.interpolate(inputs, size=(1024, 1024), mode='bilinear')
-        model.eval()
-        with torch.no_grad():
-            output = model(inputs)
-            #output_mask = torch.nn.functional.interpolate(output[:, 1:], size=(H, W), mode='nearest').argmax(dim=1).squeeze(0).detach().cpu().numpy() + 1
-            output = torch.nn.functional.interpolate(output, size=(H, W), mode='nearest').argmax(dim=1).squeeze(0).detach().cpu().numpy()
-            #out = output * (im_G < 0.5) + output_mask * (im_G >0.5)
-            rgb_predict = color_table[output].astype(np.uint8)
-            print(rgb_predict.shape)
-        rgb_predict = cv2.cvtColor(rgb_predict, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(args.predict_path+'/{}'.format(os.path.basename(im_path)), rgb_predict)
-        # plt.figure(figsize=(20, 5))
-        # plt.subplot(121)
-        # plt.imshow(im)
-        # plt.title('Original Image'), plt.xticks([]), plt.yticks([])
-        # plt.subplot(122)
-        # plt.imshow(color_table[output], cmap='gray')
-        # # plt.title('Prediction'), plt.xticks([]), plt.yticks([])
-        # # plt.subplot(133)
-        # # plt.imshow(color_table[np.load(im_path.replace('png', 'npy').replace('Images', 'Labels'))])
-        # # plt.title('Labels'), plt.xticks([]), plt.yticks([])
-        #plt.savefig('image-sorghum/rgb/{}'.format(os.path.basename(im_path).replace('tif', 'png')), bbox_inches='tight',
-        #            pad_inches=0)
-        # plt.show()
+    main()

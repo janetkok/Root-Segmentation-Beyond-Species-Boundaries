@@ -1,81 +1,75 @@
-import cv2
-from torchvision import transforms
-import torch.utils.data as data
 import os
-from glob import glob
-import numpy as np
 import random
-import torchvision.transforms.functional as F
+
+import cv2
+import numpy as np
 import torch
+import torch.utils.data as data
 from PIL import Image
 
+from utils.features import read_gray
+from utils.inference import to_tensor
 
-def random_crop(im_h, im_w, crop_h, crop_w):
-    res_h = im_h - crop_h
-    res_w = im_w - crop_w
-    i = random.randint(0, res_h)
-    j = random.randint(0, res_w)
-    return i, j, crop_h, crop_w
+CHANNEL_DIRS = ('images_R', 'images_G', 'images_B')
 
 
-def gradient_orientation_robust(img):
-    gx = cv2.Sobel(img, cv2.CV_64F, 1, 0, ksize=3)
-    gy = cv2.Sobel(img, cv2.CV_64F, 0, 1, ksize=3)
-    orientation = np.arctan2(gy, gx)
-    magnitude = np.sqrt(gx**2 + gy**2)
-    threshold = np.percentile(magnitude, 75)
-    orientation_norm = ((orientation + np.pi) / (2 * np.pi) * 255).astype(np.uint8)
-    orientation_norm[magnitude < threshold] = 0
-    return orientation_norm
+def stem(name):
+    return os.path.splitext(name)[0]
 
 
-class Plant(data.Dataset):
-    def __init__(self, root_path, method='train', crop_size=512):
-        self.root_path = root_path
+def find_labelled_images(data_dir, names):
+    """Keep the images that have a mask in <data_dir>/masks; report the ones that do not."""
+    labelled = [n for n in names if os.path.exists(os.path.join(data_dir, 'masks', stem(n) + '.png'))]
+    missing = sorted(set(names) - set(labelled))
+    if missing:
+        print('Skipping {} image(s) without a mask: {}'.format(len(missing), ', '.join(missing)))
+    return labelled
 
-        if method not in ['train', 'val']:
-            raise Exception("not implemented")
-        self.method = method
+
+class BinaryRootDataset(data.Dataset):
+    """Binary root dataset.
+
+    Expects, for each image name `<n>`:
+        <data_dir>/images_R/<n>.png, images_G/<n>.png, images_B/<n>.png   (made by process.py)
+        <data_dir>/masks/<n>.png                                           (any non-zero pixel = root)
+    """
+
+    def __init__(self, data_dir, names, train=True, crop_size=768):
+        self.data_dir = data_dir
+        self.names = list(names)
+        self.train = train
         self.crop_size = crop_size
-        self.transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-        ])
-
-        self.im_list = glob(os.path.join(self.root_path, method, 'images/*.png'))
+        missing = [d for d in CHANNEL_DIRS if not os.path.isdir(os.path.join(data_dir, d))]
+        if missing:
+            raise FileNotFoundError('{} not found in {}. Run binary/process.py --data-dir {} first.'.format(
+                ', '.join(missing), data_dir, data_dir))
 
     def __len__(self):
-        return len(self.im_list)
+        return len(self.names)
 
-    def __getitem__(self, item):
-        img_path = self.im_list[item]
-        img_R = cv2.imread(img_path.replace('images', 'images_R'), 0)
-        img_G = cv2.imread(img_path.replace('images', 'images_G'), 0)
-        img_B = cv2.imread(img_path.replace('images', 'images_B'), 0)
-        img = np.stack([img_R, img_G, img_B], axis=2)
-        if self.method == 'train':
-            gd_path = img_path.replace('images', 'masks')
-            labels = Image.open(gd_path).convert('L')
-            labels = (np.array(labels) >= 0.5).astype(np.uint8)
-            img, labels = self.resize_crop_transform(img, labels)
-        else:
-            gd_path = img_path.replace('images', 'labels').replace('png', 'npy')
-            labels = np.load(gd_path)
-            labels[labels > 1] = 1
-        return self.transform(img), torch.from_numpy(labels.copy()).long().unsqueeze(0)
+    def __getitem__(self, index):
+        name = stem(self.names[index]) + '.png'
+        img = np.stack([read_gray(os.path.join(self.data_dir, d, name)) for d in CHANNEL_DIRS], axis=2)
+        mask = np.array(Image.open(os.path.join(self.data_dir, 'masks', name)).convert('L'))
+        labels = (mask > 127).astype(np.uint8)
+        if self.train:
+            img, labels = random_resize_or_crop(img, labels, self.crop_size)
+        return to_tensor(img), torch.from_numpy(labels).long().unsqueeze(0)
 
-    def resize_crop_transform(self, img, labels):
-        if random.random() < 0.5:
-            W, H = self.crop_size, self.crop_size
-            img = cv2.resize(img, (W, H), interpolation=cv2.INTER_CUBIC)
-            labels = cv2.resize(labels, (W, H), interpolation=cv2.INTER_NEAREST)
-        else:
-            H, W, C = img.shape
-            i, j, h, w = random_crop(H, W, self.crop_size, self.crop_size)
-            labels = labels[i: (i + h), j: (j + w)]
-            img = img[i: (i + h), j: (j + w)]
 
-        if random.random() > 0.5:
-            img = np.fliplr(img)
-            labels = np.fliplr(labels)
-        return img.copy(), labels
+def random_resize_or_crop(img, labels, size):
+    """With p=0.5 resize the whole image to size x size, otherwise take a random size x size crop.
+    Then flip horizontally with p=0.5."""
+    h, w = labels.shape
+    if random.random() < 0.5 or h < size or w < size:
+        img = cv2.resize(img, (size, size), interpolation=cv2.INTER_CUBIC)
+        labels = cv2.resize(labels, (size, size), interpolation=cv2.INTER_NEAREST)
+    else:
+        i = random.randint(0, h - size)
+        j = random.randint(0, w - size)
+        img = img[i:i + size, j:j + size]
+        labels = labels[i:i + size, j:j + size]
+    if random.random() < 0.5:
+        img = np.fliplr(img)
+        labels = np.fliplr(labels)
+    return np.ascontiguousarray(img), np.ascontiguousarray(labels)

@@ -1,59 +1,43 @@
-from utils.segmentation_trainer import SegTrainer
+"""Train the binary (stage 1) root segmentation model.
+
+By default every image in <data-dir>/images that has a mask in <data-dir>/masks is used for
+training and there is no validation, as in the paper. The final weights are written to
+<save-dir>/<name>/final_model.pth.
+
+Example:
+    python binary/process.py --data-dir plant_data/binary     # once, to make the input channels
+    python binary/train.py --name binary --data-dir plant_data/binary
+"""
 import argparse
 import os
-import torch
-args = None
+
+from datasets.plant_dataset import BinaryRootDataset, find_labelled_images
+from utils.features import list_images
+from utils.trainer import SegTrainer, add_training_args
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Train')
-    parser.add_argument('--name', default='phase1_pearl',
-                        help='the name of the experiment')
-    parser.add_argument('--data-dir', default='',
-                        help='training data directory')
-    parser.add_argument('--save-dir', default='./logs',
-                        help='directory to save models.')
-    parser.add_argument('--model-type', default='unet',
-                        help='model name unet, unet++, deeplabv3+, fcn8s')
-    parser.add_argument('--seed', type=int, default=15,
-                        help='random seed')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--data-dir', required=True, help='folder containing images/, masks/ and images_R|G|B/')
+    parser.add_argument('--train-list', default=None,
+                        help='optional text file of image names to train on (default: all images with a mask)')
+    add_training_args(parser)
+    return parser.parse_args()
 
-    parser.add_argument('--lr', type=float, default=5e-5,
-                        help='the initial learning rate')
-    parser.add_argument('--weight-decay', type=float, default=5e-4,
-                        help='the weight decay')
-    parser.add_argument('--resume', default='',
-                        help='the path of resume training model')
-    parser.add_argument('--max-model-num', type=int, default=2,
-                        help='max models num to save ')
-    parser.add_argument('--max-epoch', type=int, default=1000,
-                        help='max training epoch')
-    parser.add_argument('--val-epoch', type=int, default=1,
-                        help='the num of steps to log training information')
-    parser.add_argument('--val-start', type=int, default=5,
-                        help='the epoch start to val')
 
-    parser.add_argument('--batch-size', type=int, default=8,
-                        help='train batch size')
-
-    parser.add_argument('--num-workers', type=int, default=8,
-                        help='the num of training process')
-
-    parser.add_argument('--crop-size', type=int, default=1024,
-                        help='the crop size of the train image')
-    parser.add_argument('--val-resize', type=int, default=1024,
-                        help='the crop size of the train image')
-    parser.add_argument('--downsample-ratio', type=int, default=32,
-                        help='downsample ratio')
-    parser.add_argument('--num-cls', type=int, default=9,
-                        help='number of classes')
-
-    args = parser.parse_args()
-    return args
+def main():
+    args = parse_args()
+    image_dir = os.path.join(args.data_dir, 'images')
+    train_names = find_labelled_images(args.data_dir, list_images(image_dir, args.train_list))
+    val_set = None
+    if args.val_list:
+        val_names = find_labelled_images(args.data_dir, list_images(image_dir, args.val_list))
+        if not args.train_list:  # hold the validation images out of the default "all images" training set
+            train_names = [n for n in train_names if n not in set(val_names)]
+        val_set = BinaryRootDataset(args.data_dir, val_names, train=False)
+    train_set = BinaryRootDataset(args.data_dir, train_names, train=True, crop_size=args.crop_size)
+    SegTrainer(args, train_set, val_set, num_classes=2).train()
 
 
 if __name__ == '__main__':
-    args = parse_args()
-    torch.backends.cudnn.benchmark = True
-    trainer = SegTrainer(args)
-    trainer.setup()
-    trainer.train()
+    main()

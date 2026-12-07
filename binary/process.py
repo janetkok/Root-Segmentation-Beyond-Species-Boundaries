@@ -1,41 +1,41 @@
-import cv2
-import numpy as np
+"""Precompute the binary model's input channels for training.
+
+Reads   <data-dir>/images/*
+Writes  <data-dir>/images_R/<name>.png   gradient orientation, Sobel kernel 3
+        <data-dir>/images_G/<name>.png   adaptive threshold
+        <data-dir>/images_B/<name>.png   gradient orientation, Sobel kernel 7
+
+Example:
+    python binary/process.py --data-dir plant_data/binary
+"""
+import argparse
 import os
-import glob
-import tqdm
-import shutil
 
-def gradient_orientation_robust(img, ksize):
-    gx = cv2.Sobel(img, cv2.CV_64F, 1, 0, ksize=ksize)
-    gy = cv2.Sobel(img, cv2.CV_64F, 0, 1, ksize=ksize)
-    orientation = np.arctan2(gy, gx)
-    magnitude = np.sqrt(gx**2 + gy**2)
-    threshold = np.percentile(magnitude, 75)
-    orientation_norm = ((orientation + np.pi) / (2 * np.pi) * 255).astype(np.uint8)
-    orientation_norm[magnitude < threshold] = 0
-    orientation_norm = cv2.normalize(orientation_norm, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-    return orientation_norm
+import cv2
+from tqdm import tqdm
 
-k = 188
-im_list = glob.glob(os.path.join('painting/images', '*.png'))
-for im_path in tqdm.tqdm(im_list):
-    im = cv2.imread(im_path, 0)
-    height, width = im.shape[:2]
-    img = cv2.GaussianBlur(im, (15, 15), 0)
-
-    orientation_3 = gradient_orientation_robust(im, 3)
-    orientation_7 = gradient_orientation_robust(im, 7)
+from utils.features import compute_channels, list_images, read_gray
 
 
-    im_35 = cv2.adaptiveThreshold(
-        img, 255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,
-        35, 1
-    )
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--data-dir', required=True, help='folder that contains images/')
+    args = parser.parse_args()
 
-    cv2.imwrite('painting/images_R/{}'.format(os.path.basename(im_path)), orientation_3)
-    cv2.imwrite('painting/images_B/{}'.format(os.path.basename(im_path)), orientation_7)
-    cv2.imwrite('painting/images_G/{}'.format(os.path.basename(im_path)), im_35)
+    image_dir = os.path.join(args.data_dir, 'images')
+    names = list_images(image_dir)
+    out_dirs = [os.path.join(args.data_dir, d) for d in ('images_R', 'images_G', 'images_B')]
+    for d in out_dirs:
+        os.makedirs(d, exist_ok=True)
+
+    for name in tqdm(names, desc='Computing input channels'):
+        channels = compute_channels(read_gray(os.path.join(image_dir, name)))
+        out_name = os.path.splitext(name)[0] + '.png'
+        for out_dir, channel in zip(out_dirs, channels):
+            if not cv2.imwrite(os.path.join(out_dir, out_name), channel):
+                raise IOError('Failed to write {}'.format(os.path.join(out_dir, out_name)))
+    print('Wrote {} images to {}'.format(len(names), ', '.join(out_dirs)))
 
 
+if __name__ == '__main__':
+    main()
