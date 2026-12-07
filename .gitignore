@@ -11,3 +11,8 @@ logs/
 *.csv
 *.json
 *.out
+.DS_Store
+.venv/
+plant_data/
+weights/
+outputs/

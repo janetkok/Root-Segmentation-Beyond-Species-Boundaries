@@ -1,0 +1,8 @@
+# Install PyTorch first if you need a specific CUDA build (see README), then: pip install -r requirements.txt
+# Tested with torch 2.11.0+cu128, torchvision 0.26.0, opencv-python 5.1.0, numpy 2.5.4, pillow 13.0.0, Python 3.13
+torch>=2.0
+torchvision>=0.15
+numpy>=1.24
+opencv-python>=4.8
+pillow>=10.0
+tqdm>=4.65
