@@ -85,9 +85,6 @@ Root-Segmentation-Beyond-Species-Boundaries/
     └── multiclass.pth       # stage 2 model (trained on train_joint.txt: pearl millet + sorghum)
 ```
 
-You can put them elsewhere: every script takes the paths as arguments.
-
-The two datasets contain different images, even where file names match. `binary/masks/` also has some masks with no matching image; training skips them.
 
 ## 3. Quick start: run the pretrained models
 
